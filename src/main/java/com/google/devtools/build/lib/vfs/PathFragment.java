@@ -333,6 +333,28 @@ public abstract sealed class PathFragment
   }
 
   /**
+   * Returns a strict descendant of this {@link PathFragment} formed by resolving {@code other}
+   * relative to this path.
+   *
+   * @throws IllegalArgumentException if {@code other} is empty, absolute, contains {@code ..}, or
+   *     resolves to {@code this} (e.g. {@code "."})
+   */
+  public PathFragment getDescendant(String other) {
+    Preconditions.checkNotNull(other);
+    Preconditions.checkArgument(
+        OS.getDriveStrLength(other) == 0 && !containsUplevelReferences(other),
+        "Path '%s' is not a confined relative path",
+        other);
+    PathFragment result = getRelative(other);
+    Preconditions.checkArgument(
+        result.startsWith(this) && !result.equals(this),
+        "Path '%s' must be a strict descendant of '%s'",
+        other,
+        this);
+    return result;
+  }
+
+  /**
    * Returns the parent directory of this {@link PathFragment}.
    *
    * <p>If this is called on an single directory for a relative path, this returns an empty relative

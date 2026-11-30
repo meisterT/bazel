@@ -139,6 +139,21 @@ public class PathFragmentWindowsTest {
   }
 
   @Test
+  public void testGetDescendantWindows() {
+    PathFragment base = create("C:/a/b");
+    assertThat(base.getDescendant("c\\d")).isEqualTo(create("C:/a/b/c/d"));
+    assertThat(base.getDescendant(".\\c\\d")).isEqualTo(create("C:/a/b/c/d"));
+
+    assertThrows(IllegalArgumentException.class, () -> base.getDescendant("C:/a/b/c"));
+    assertThrows(IllegalArgumentException.class, () -> base.getDescendant("C:\\a\\b\\c"));
+    assertThrows(IllegalArgumentException.class, () -> base.getDescendant("\\c"));
+    assertThrows(IllegalArgumentException.class, () -> base.getDescendant("..\\c"));
+    assertThrows(IllegalArgumentException.class, () -> base.getDescendant("c\\..\\d"));
+    assertThrows(IllegalArgumentException.class, () -> base.getDescendant(""));
+    assertThrows(IllegalArgumentException.class, () -> base.getDescendant("."));
+  }
+
+  @Test
   public void testEmptyPathToEmptyPathWindows() {
     assertThat(create("C:/")).isEqualTo(create("C:/"));
   }

@@ -3887,7 +3887,13 @@ public class RemoteExecutionServiceTest {
   }
 
   private void assertTreeRejected(Tree tree, String expectedName) throws Exception {
-    String treeOut = "bazel-out/k8-fastbuild/bin/pkg/out.tree";
+    String treeOut = "outputs/pkg/out.tree";
+    Artifact outputDirectory =
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(
+            artifactRoot, PathFragment.create(treeOut));
+    Spawn spawn = newSpawn(ImmutableMap.of(), ImmutableSet.of(outputDirectory));
+    RemoteAction action =
+        newRemoteExecutionService().buildRemoteAction(spawn, newSpawnExecutionContext(spawn));
     ActionResult ar =
         ActionResult.newBuilder()
             .addOutputDirectories(
@@ -3901,7 +3907,146 @@ public class RemoteExecutionServiceTest {
             IOException.class,
             () ->
                 RemoteExecutionService.parseActionResultMetadata(
-                    cache, digestUtil, remoteActionExecutionContext, ar, remotePathResolver));
+                    cache,
+                    digestUtil,
+                    action.getRemoteActionExecutionContext(),
+                    ar,
+                    remotePathResolver));
     assertThat(e).hasMessageThat().contains("Malformed path component: " + expectedName);
+  }
+
+  @Test
+  public void downloadOutputs_undeclaredOutputs_rejected() throws Exception {
+    // Simulate a SymlinkForest directory symlink inside execRoot pointing to the source checkout.
+    Path sourceCheckoutDir = fs.getPath("/workspace/tools");
+    sourceCheckoutDir.createDirectoryAndParents();
+    execRoot.getChild("tools").createSymbolicLink(sourceCheckoutDir);
+
+    Artifact declared =
+        ActionsTestUtil.createArtifact(artifactRoot, execRoot.getRelative("outputs/declared.out"));
+    Spawn spawn = newSpawn(ImmutableMap.of(), ImmutableSet.of(declared));
+    RemoteExecutionService service = newRemoteExecutionService();
+    RemoteAction action = service.buildRemoteAction(spawn, newSpawnExecutionContext(spawn));
+    when(remoteOutputChecker.shouldDownloadOutput(ArgumentMatchers.<PathFragment>any(), any()))
+        .thenReturn(true);
+
+    Digest payload = cache.addContents(remoteActionExecutionContext, "pwned");
+    Digest emptyTreeDigest =
+        cache.addContents(
+            remoteActionExecutionContext,
+            Tree.newBuilder().setRoot(Directory.getDefaultInstance()).build().toByteArray());
+    ImmutableList<ActionResult> poisonedResults =
+        ImmutableList.of(
+            ActionResult.newBuilder()
+                .addOutputFiles(OutputFile.newBuilder().setPath("tools/bazel").setDigest(payload))
+                .build(),
+            ActionResult.newBuilder()
+                .addOutputDirectories(
+                    OutputDirectory.newBuilder()
+                        .setPath("outputs/undeclared_dir")
+                        .setTreeDigest(emptyTreeDigest))
+                .build(),
+            ActionResult.newBuilder()
+                .addOutputSymlinks(
+                    OutputSymlink.newBuilder()
+                        .setPath("outputs/undeclared_link")
+                        .setTarget("/etc/passwd"))
+                .build());
+
+    for (ActionResult poisoned : poisonedResults) {
+      IOException e =
+          assertThrows(
+              IOException.class,
+              () ->
+                  service.downloadOutputs(
+                      action,
+                      RemoteActionResult.createFromCache(CachedActionResult.remote(poisoned))));
+      assertThat(e).hasMessageThat().contains("undeclared or colliding output path");
+    }
+    assertThat(sourceCheckoutDir.getChild("bazel").exists()).isFalse();
+    assertThat(execRoot.getRelative("outputs/undeclared_link").exists(Symlinks.NOFOLLOW)).isFalse();
+  }
+
+  @Test
+  public void downloadOutputs_symlinkAndDirectoryCollisions_rejected() throws Exception {
+    Path outsideDir = fs.getPath("/outside");
+    outsideDir.createDirectoryAndParents();
+    Artifact declaredDir =
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(
+            artifactRoot, PathFragment.create("outputs/dir"));
+    Spawn spawn = newSpawn(ImmutableMap.of(), ImmutableSet.of(declaredDir));
+    RemoteExecutionService service = newRemoteExecutionService();
+    RemoteAction action = service.buildRemoteAction(spawn, newSpawnExecutionContext(spawn));
+    createOutputDirectories(spawn);
+    when(remoteOutputChecker.shouldDownloadOutput(ArgumentMatchers.<PathFragment>any(), any()))
+        .thenReturn(true);
+
+    // 1. SymlinkNode and DirectoryNode with the same name inside a Tree.
+    Directory childDir =
+        Directory.newBuilder()
+            .addSymlinks(SymlinkNode.newBuilder().setName("pwned").setTarget("/etc/passwd"))
+            .build();
+    Tree collidingTree =
+        Tree.newBuilder()
+            .setRoot(
+                Directory.newBuilder()
+                    .addSymlinks(
+                        SymlinkNode.newBuilder()
+                            .setName("escape")
+                            .setTarget(outsideDir.getPathString()))
+                    .addDirectories(
+                        DirectoryNode.newBuilder()
+                            .setName("escape")
+                            .setDigest(digestUtil.compute(childDir))))
+            .addChildren(childDir)
+            .build();
+    ActionResult treeCollision =
+        ActionResult.newBuilder()
+            .addOutputDirectories(
+                OutputDirectory.newBuilder()
+                    .setPath("outputs/dir")
+                    .setTreeDigest(
+                        cache.addContents(
+                            remoteActionExecutionContext, collidingTree.toByteArray())))
+            .build();
+    IOException e1 =
+        assertThrows(
+            IOException.class,
+            () ->
+                service.downloadOutputs(
+                    action,
+                    RemoteActionResult.createFromCache(CachedActionResult.remote(treeCollision))));
+    assertThat(e1).hasMessageThat().contains("Duplicate directory entry: escape");
+
+    // 2. OutputDirectory and OutputSymlink with the same declared path in ActionResult.
+    Tree symlinkTree =
+        Tree.newBuilder()
+            .setRoot(
+                Directory.newBuilder()
+                    .addSymlinks(
+                        SymlinkNode.newBuilder().setName("pwned").setTarget("/etc/passwd")))
+            .build();
+    ActionResult topLevelCollision =
+        ActionResult.newBuilder()
+            .addOutputDirectories(
+                OutputDirectory.newBuilder()
+                    .setPath("outputs/dir")
+                    .setTreeDigest(
+                        cache.addContents(remoteActionExecutionContext, symlinkTree.toByteArray())))
+            .addOutputSymlinks(
+                OutputSymlink.newBuilder()
+                    .setPath("outputs/dir")
+                    .setTarget(outsideDir.getPathString()))
+            .build();
+    IOException e2 =
+        assertThrows(
+            IOException.class,
+            () ->
+                service.downloadOutputs(
+                    action,
+                    RemoteActionResult.createFromCache(
+                        CachedActionResult.remote(topLevelCollision))));
+    assertThat(e2).hasMessageThat().contains("undeclared or colliding output path");
+    assertThat(outsideDir.getChild("pwned").exists(Symlinks.NOFOLLOW)).isFalse();
   }
 }
